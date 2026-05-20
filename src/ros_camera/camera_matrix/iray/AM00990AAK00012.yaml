@@ -1,0 +1,26 @@
+image_width: 1600
+image_height: 1000
+camera_name: AM00990AAK00012
+camera_matrix:
+  rows: 3
+  cols: 3
+  data: [5229.48322,    0.     ,  899.17936,
+            0.     , 5231.44845,  594.55358,
+            0.     ,    0.     ,    1.     ]
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data: [-0.063324, 2.165662, -0.002128, -0.002526, 0.000000]
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data: [1., 0., 0.,
+         0., 1., 0.,
+         0., 0., 1.]
+projection_matrix:
+  rows: 3
+  cols: 4
+  data: [5233.94043,    0.     ,  897.11484,    0.     ,
+            0.     , 5236.63037,  593.16939,    0.     ,
+            0.     ,    0.     ,    1.     ,    0.     ]

@@ -1,0 +1,11 @@
+/camera_node:
+  ros__parameters:
+    exposure_time: 1500.0 # can be changed
+    gain: 16.0 # can be changed
+    camera_acsn: 'DA0498835' # shouldn't be changed
+    camera_namespace: 'camera/front' # shouldn't be changed
+    use_sensor_data_qos: True
+    fps: 160.0
+    # the none-compressed image topic is "/camera/front/capture"
+    # compressed image topic is "/camera/front/compressed"
+    # other topic is I-N-V-A-L-I-D !!!

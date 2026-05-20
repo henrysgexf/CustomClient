@@ -1,0 +1,318 @@
+#include "ros_camera/HikCam.hpp"
+
+namespace rmCamera
+{
+void hikCam::readCamInfo()
+{
+  if (camera_info_manager_->validateURL(info_url_))
+  {
+    camera_info_manager_->loadCameraInfo(info_url_);
+    camera_info_msg_ = camera_info_manager_->getCameraInfo();
+  }
+  else
+  {
+    RCLCPP_WARN(this->get_logger(), "Invalid camera info URL: %s", info_url_.c_str());
+  }
+}
+hikCam::hikCam(const rclcpp::NodeOptions& options) : Node("hik_camera", options)
+{
+  RCLCPP_INFO(this->get_logger(), "Openning HIK Camera.");
+
+  declareParams();
+  sdkList();
+  open(camera_acsn_);
+  camera_info_manager_ = std::make_unique<camera_info_manager::CameraInfoManager>(this, camera_acsn_);
+  readCamInfo();
+  camera_pub_ = image_transport::create_camera_publisher(this, camera_namespace_ + Pname::topic, qos);
+  timer_group_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  hz_ = this->create_publisher<std_msgs::msg::Float64>("/camera/hz", 10);
+  image_msg_.data.resize(height_ * width_ * 3);
+  image_msg_.header.frame_id = "camera";
+  image_msg_.encoding = "bgr8";
+  time_stamp_new = this->now();
+  time_stamp = this->now();
+  int64 triggerGap = 1.0e9/(fps*2);
+  params_callback_handle_ =
+    this->add_on_set_parameters_callback(
+      std::bind(&hikCam::parametersCallback, this, std::placeholders::_1));
+    
+  SoftwareTrigger = this->create_wall_timer(
+      std::chrono::nanoseconds(triggerGap),
+      std::bind(&hikCam::onTrigger, this),timer_group_);  
+
+}
+hikCam::~hikCam()
+{
+    if(hCamera != nullptr)
+    {
+        MV_CC_StopGrabbing(hCamera);
+        MV_CC_CloseDevice(hCamera);
+        MV_CC_DestroyHandle(hCamera);
+        hCamera = nullptr;
+    }
+}
+
+void hikCam::onTrigger()
+{
+    auto t1 = this->now();
+    if(frame_ok.load(std::memory_order_acquire)||(t1-time_stamp_new).nanoseconds()/1.0e6 > 10)
+    {
+        time_stamp_new = this->now() + rclcpp::nanoseconds(int64(time_offset*1.0e6));
+        nRet = MV_CC_SetCommandValue(hCamera, "TriggerSoftware");
+        if (MV_OK != nRet)
+        {
+            RCLCPP_WARN(this->get_logger(),"HikCam ERROR: TriggerSoftware Failed");
+            fail_count_ ++;
+        }
+        frame_ok = false;
+        time_que_.push_back(time_stamp_new);
+    }
+    if(fail_count_ > 5)
+    {
+        RCLCPP_ERROR(this->get_logger(), "HikCam ERROR: Failed to get image buffer, exit!");
+        rclcpp::shutdown();
+    }
+}
+
+void hikCam::onGetFrame(unsigned char *pData, MV_FRAME_OUT_INFO_EX *pFrameInfo, void *pUser)
+{
+    hikCam* pDev = static_cast<hikCam*>(pUser);
+    if (pData == NULL)
+    {
+        RCLCPP_WARN(pDev->get_logger(),"pFrame is NULL");
+        pDev->fail_count_++;
+    }
+    pDev->frame_ok = true;
+    pDev->grab(pData,pFrameInfo);
+    
+}
+
+void hikCam::grab(unsigned char* frameBuf,MV_FRAME_OUT_INFO_EX* pFrameInfo)
+{
+    const auto grab_time = this->now();
+    convertParam.nWidth = width_;
+    convertParam.nHeight = height_;
+    convertParam.pSrcData = frameBuf;
+    convertParam.nSrcDataLen = pFrameInfo->nFrameLen;
+    convertParam.enSrcPixelType = pFrameInfo->enPixelType;
+    convertParam.enDstPixelType = PixelType_Gvsp_BGR8_Packed;
+    convertParam.pDstBuffer = image_msg_.data.data();
+    convertParam.nDstBufferSize = pFrameInfo->nWidth * pFrameInfo->nHeight * 3;
+    nRet = MV_CC_ConvertPixelType(hCamera, &convertParam);
+    if (nRet != MV_OK)
+    {
+        RCLCPP_WARN(this->get_logger(),"HikCam ERROR: PixelConvert Failed");
+        fail_count_ ++;
+    }
+
+    // if(time_que_.size() > 1 && (grab_time-time_que_.front()).nanoseconds()/1.0e6 > 15) time_que_.pop_front();
+    image_msg_.header.stamp  = time_que_.front();
+
+    camera_info_msg_.height = image_msg_.height = height_;
+    camera_info_msg_.width = image_msg_.width = width_;
+    image_msg_.step = image_msg_.width * 3;
+
+    std_msgs::msg::Float64 hz;
+    hz.data = 1/(time_que_.front() - time_stamp).seconds();
+    time_stamp = time_que_.front();
+
+    camera_pub_.publish(image_msg_, camera_info_msg_);
+    hz_->publish(hz);
+    
+    // debug
+
+    fail_count_ = 0;
+    temp_time = this->now();
+    RCLCPP_INFO(this->get_logger(),"time cost %lf , blockId %ld que size : %d",
+    (temp_time-time_que_.front()).nanoseconds()/1.0e6,
+    pFrameInfo->nFrameNum , time_que_.size()); 
+    
+    time_que_.pop_front();
+}
+
+void hikCam::declareParams()
+{
+    // debug
+    debug_ = this->declare_parameter("debug",false);
+    // Exposure time
+    expo_us = this->declare_parameter<double>(Pname::exposure, 2000.0);
+    RCLCPP_INFO(this->get_logger(), "Exposure time: %f", expo_us);
+    // Gain
+    gain_db = this->declare_parameter<double>(Pname::gain, 8.0);
+    RCLCPP_INFO(this->get_logger(), "Gain: %f", gain_db);
+    // CameraAcSn
+    camera_acsn_ = this->declare_parameter(Pname::acsn, "");
+    RCLCPP_INFO(this->get_logger(), "Camera AcSn: %s", camera_acsn_.c_str());
+    // CameraPrefix
+    camera_namespace_ = this->declare_parameter(Pname::prefix, "");
+    RCLCPP_INFO(this->get_logger(), "Camera Prefix: %s", camera_namespace_.c_str());
+    // CameraType
+
+    // FPS
+    fps = this->declare_parameter<double>(Pname::fps, 200.0);
+    RCLCPP_INFO(this->get_logger(), "FPS: %f", fps);
+    // transport strategy
+    bool use_sensor_data_qos = 
+        this->declare_parameter("use_sensor_data_qos", false);
+    qos = use_sensor_data_qos ? 
+        rmw_qos_profile_sensor_data : 
+        rmw_qos_profile_default;
+
+    info_url_ = this->declare_parameter(Pname::info_url, "null");
+    RCLCPP_INFO(this->get_logger(), "Camera Info: %s", info_url_.c_str());
+
+    time_offset = this->declare_parameter<double>("time_offset",0.0);
+    RCLCPP_INFO(this->get_logger(), "Time offset: %f", time_offset);
+}
+void hikCam::sdkList()
+{
+    memset(&deviceList, 0, sizeof(MV_CC_DEVICE_INFO_LIST));
+    nRet = MV_CC_EnumDevices(/*MV_GIGE_DEVICE |*/ MV_USB_DEVICE, &deviceList);
+    if (nRet != MV_OK ) 
+    {
+        RCLCPP_ERROR(this->get_logger(), ("HikCam ERROR: Enumerate Failed," + std::to_string(nRet)).c_str());
+        rclcpp::shutdown();
+    }
+    int iCameraCounts = deviceList.nDeviceNum;
+    std::string totRes = "";
+    for (unsigned int cameraIndex = 0; cameraIndex < iCameraCounts; cameraIndex++)
+    {
+        const auto& spInfo = deviceList.pDeviceInfo[cameraIndex]->SpecialInfo.stUsb3VInfo;
+        totRes = totRes + ((const char*)spInfo.chSerialNumber);
+        totRes = totRes + ", ";
+    }
+    RCLCPP_INFO(this->get_logger(), "Hik Find %d Camera.", iCameraCounts);
+    if(iCameraCounts <= 0)
+    {
+        RCLCPP_ERROR(this->get_logger(), "HikCam ERROR: No Hik Camera Find!");
+        rclcpp::shutdown();
+        return;
+    }
+    RCLCPP_INFO(this->get_logger(), "Hik: %s", totRes.c_str());
+}
+
+void hikCam::open(std::string& acsn)
+{
+    unsigned int cameraIndex = 0;
+    if(acsn.length() > 0)
+    {
+        for (cameraIndex = 0; cameraIndex < deviceList.nDeviceNum && cameraIndex < 10; cameraIndex++)
+        {
+            const MV_USB3_DEVICE_INFO& spInfo = deviceList.pDeviceInfo[cameraIndex]->SpecialInfo.stUsb3VInfo;
+            acsn = (const char*)spInfo.chSerialNumber;
+            if (camera_acsn_ == acsn)
+                break;
+        }
+        if (cameraIndex >= deviceList.nDeviceNum || cameraIndex >= 10)
+        {
+            RCLCPP_ERROR(this->get_logger(), "HikCam ERROR: No corresponding AcSn found!");
+            rclcpp::shutdown();
+        }
+    }
+    else
+    {
+        cameraIndex = 0;
+        const MV_USB3_DEVICE_INFO& spInfo = deviceList.pDeviceInfo[cameraIndex]->SpecialInfo.stUsb3VInfo;
+        acsn = (const char*)spInfo.chSerialNumber;
+    }
+    info_url_ = info_url_  + CAM_TYPE + "/" + acsn + ".yaml";
+    nRet = MV_CC_CreateHandle(&hCamera, deviceList.pDeviceInfo[cameraIndex]);  
+
+    nRet = MV_CC_OpenDevice(hCamera);  // connect with the camera
+
+    // 获得相机的特性描述结构体。该结构体中包含了相机可设置的各种参数的范围信息。
+    // 决定了相关函数的参数
+    MV_CC_GetIntValue(hCamera, "Width", &temp_int_);
+    width_ = temp_int_.nCurValue;
+    MV_CC_GetIntValue(hCamera, "Height", &temp_int_);
+    height_ = temp_int_.nCurValue;
+
+    // 0x01080009 for BayerRG8
+    MV_CC_SetEnumValue(hCamera, "PixelFormat", 0x01080009); 
+    // 0 for Bits_8, 3 for Bits_12
+    MV_CC_SetEnumValue(hCamera, "ADCBitDepth", 0);
+
+    // // this seems to be unuseful, becauseof the operations above
+    // MV_CC_SetFloatValue(hCamera, "AcquisitionFrameRate", 240); 
+
+    // // 设置触发模式为off
+    // MV_CC_SetEnumValue(hCamera, "TriggerMode", MV_TRIGGER_MODE_OFF);  
+    // // 设置触发模式为on, 软触发
+    MV_CC_SetEnumValue(hCamera, "TriggerMode", MV_TRIGGER_MODE_ON);
+    MV_CC_SetEnumValue(hCamera, "TriggerSource", MV_TRIGGER_SOURCE_SOFTWARE);
+
+    MV_CC_SetEnumValue(hCamera, "ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
+    MV_CC_SetEnumValue(hCamera, "ExposureMode", MV_EXPOSURE_MODE_TIMED);
+    setExpo(expo_us);
+    
+    MV_CC_SetEnumValue(hCamera, "GainAuto", MV_GAIN_MODE_OFF);
+    setGain(gain_db);
+
+    // 需要设置设备图像缓存大小, 因为软触发的异步取图会有图像堆积
+    MV_CC_SetImageNodeNum(hCamera, 3);
+    // "Gamma"; // TODO
+    nRet = MV_CC_RegisterImageCallBackEx(hCamera,onGetFrame,this);
+    if (nRet != MV_OK)
+    {
+        RCLCPP_ERROR(this->get_logger(), "HikCam ERROR: Enumerate Failed,%X",nRet );
+    }
+    // 开始取流
+    MV_CC_StartGrabbing(hCamera);  
+    MV_CC_SetGrabStrategy(hCamera, MV_GrabStrategy_OneByOne);
+}
+hikCam::setRes hikCam::setExpo(const double expo_us)
+{
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = false;
+  if(expo_us*fps*0.9 >= 1e6) return result;
+  nRet = MV_CC_SetFloatValue(hCamera, "ExposureTime", expo_us);
+  if (nRet != MV_OK ) 
+    RCLCPP_ERROR(this->get_logger(), ("HikCam Error At setExpo()," + std::to_string(nRet)).c_str());
+  result.successful = true;
+  this->expo_us = expo_us;
+  return result;
+}
+hikCam::setRes hikCam::setGain(const double gain_db)
+{
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = false;
+  nRet = MV_CC_SetFloatValue(hCamera, "Gain", gain_db);
+  if (nRet != MV_OK ) 
+    RCLCPP_ERROR(this->get_logger(), ("HikCam Error At setGain()," + std::to_string(nRet)).c_str());
+  result.successful = true;
+  this->gain_db = gain_db;
+  return result;
+}
+hikCam::setRes hikCam::setOffset(const double offset)
+{
+    rcl_interfaces::msg::SetParametersResult result;
+    time_offset = this->get_parameter("camera_offset").as_double();
+    RCLCPP_INFO(this->get_logger(), "Set offset: %lf", time_offset);
+    result.successful = true;
+    return result;
+}
+hikCam::setRes hikCam::parametersCallback(
+    const std::vector<rclcpp::Parameter>& parameters)
+{
+    std::string paramName;
+    for (const auto& param : parameters)
+    {
+        paramName = param.get_name();
+        if (paramName == Pname::exposure)
+            return setExpo(param.as_double());
+        if (paramName == Pname::gain)
+            return setGain(param.as_double());
+        if(paramName == "time_offset")
+            return setOffset(param.as_double());
+    }
+    rcl_interfaces::msg::SetParametersResult result;
+    result.successful = false;
+    return result;
+}
+}
+
+#include "rclcpp_components/register_node_macro.hpp"
+// Register the component with class_loader.
+// This acts as a sort of entry point, allowing the component to be discoverable when its library
+// is being loaded into a running process.
+RCLCPP_COMPONENTS_REGISTER_NODE(rmCamera::hikCam)
